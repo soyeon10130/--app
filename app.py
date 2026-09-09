@@ -20,11 +20,6 @@ DOMESTIC_REPOSITION = {'ICN', 'GMP'}
 REPOSITION_GAP_WINDOW_H = 8.0   # 국내 재배치 도착~재출발 간격이 이보다 크면 별도 비행으로 봄
 
 def read_excel_safe(uploaded, **kwargs):
-    """
-    업로드된 파일(Streamlit UploadedFile)은 한 번 읽으면 커서가 끝까지 이동해서
-    같은 객체를 다시 읽으면 빈 데이터가 반환된다. 매번 읽기 전에 커서를 처음으로
-    되돌려서 이 문제를 방지한다.
-    """
     if hasattr(uploaded, 'seek'):
         uploaded.seek(0)
     return pd.read_excel(uploaded, **kwargs)
@@ -34,14 +29,30 @@ def read_excel_safe(uploaded, **kwargs):
 # ═══════════════════════════════════════════
 RAMP_RETURN_GAP_WINDOW_H = 6.0   # 회항 도착~재출발 ATD 간격이 이보다 크면 별도 비행(다음날 등)으로 보고 병합 안함
 
+def _mk_seg(r):
+    """야간 산정용 원본 구간 정보(병합 전 행의 Date/ATD/ATA/C-I/C-O)."""
+    return {"date": r['Date'], "atd": r['ATD'], "ata": r['ATA'],
+            "ci": r['운항 C/I'], "co": r['운항 C/O']}
+
+def _parse_flt_dates(series):
+    out = pd.to_datetime(series, format="%d%b%y", errors="coerce")
+    if out.isna().any():
+        out = pd.to_datetime(series)
+    return out
+
 def normalize_ramp_returns(df):
     """
     FltReport 원본에서 램프리턴/불이착(From==To 회항편)을 자동 감지해
-    운항정산 계산 전에 보정한다. (연장시간 = 인/아웃바운드 블락타임(Bl Hrs) 합산 기준)
+    운항정산 계산 전에 보정한다.
+      - 연장시간 : 인/아웃바운드 블락타임(Bl Hrs) 합산 기준
+      - 야간시간 : 병합 전 각 구간의 운항 C/I~C/O 를 따로 계산해 합산
+                   (회항 착륙~재출발 사이 지상 대기시간은 야간에서 제외)
+      - 운항 C/I : 회항편(최초) C/I 유지. 재출발편 C/I 로 덮어쓰면 'C/I > ATD' 로
+                   인식되어 C/I 가 하루 앞당겨지는 오류가 난다(8월 602/102편 야간 오류 원인).
+      - 운항 크루가 비어 있는 중복행(객실 크루용)은 병합 대상에서 제외한다(중복 병합/로그 방지).
     """
     d = df.copy().reset_index(drop=True)
-
-    date_dt = pd.to_datetime(d['Date'])
+    date_dt = _parse_flt_dates(d['Date'])
 
     def to_dt(i, t):
         if pd.isna(t):
@@ -63,6 +74,8 @@ def normalize_ramp_returns(df):
         lambda x: frozenset(n for n in str(x).split() if n and n != 'nan') if not pd.isna(x) else frozenset()
     )
     d = d.sort_values('_atd_dt', kind='stable').reset_index(drop=True)
+    if '_night_segs' not in d.columns:
+        d['_night_segs'] = None
 
     drop_idx = set()
     replace_rows = {}
@@ -77,6 +90,8 @@ def normalize_ramp_returns(df):
         flight = row['_flight_s']
         origin = row['From']
         crew_s = row['_crew_s']
+        if not crew_s:                      # 운항 크루 없는 중복행은 건너뜀
+            continue
         bl_hrs = row['Bl Hrs']
         bl_h = (bl_hrs.hour + bl_hrs.minute / 60 + bl_hrs.second / 3600) if isinstance(bl_hrs, datetime.time) else 0.0
         if row['_atd_dt'] is None:
@@ -89,13 +104,9 @@ def normalize_ramp_returns(df):
             (d['_atd_dt'].notna()) &
             (d['_atd_dt'] > row['_atd_dt'])
         ].sort_values('_atd_dt')
-
-        # 회항편과 재출발편의 운항 크루가 겹치는 경우에만 병합 대상으로 본다.
-        # (같은 편명이라도 크루가 완전히 다르면 서로 다른 비행이므로 병합하면 안 됨.
-        #  예: 131편 ICN→ICN 회항(A팀)과 131편 ICN→EWR(B팀)은 별개 비행)
-        if crew_s:
-            candidates = candidates[candidates['_crew_s'].apply(lambda cs: len(cs & crew_s) > 0)]
-
+        # 회항편과 재출발편의 운항 크루가 겹치는 경우에만 병합 (크루가 다르면 별개 비행)
+        candidates = candidates[candidates['_crew_s'].apply(lambda cs: len(cs & crew_s) > 0)]
+        candidates = candidates[~candidates.index.isin(drop_idx)]
         if candidates.empty:
             continue
 
@@ -104,7 +115,6 @@ def normalize_ramp_returns(df):
         if row['_ata_dt'] is None or nxt['_atd_dt'] is None:
             continue
         gap_hours = (nxt['_atd_dt'] - row['_ata_dt']).total_seconds() / 3600
-
         if gap_hours > RAMP_RETURN_GAP_WINDOW_H:
             continue
 
@@ -116,6 +126,8 @@ def normalize_ramp_returns(df):
         merged['ATD'] = row['ATD']
         if pd.notna(row['STD']):
             merged['STD'] = row['STD']
+        if pd.notna(row['운항 C/I']):        # 최초(회항편) C/I 유지
+            merged['운항 C/I'] = row['운항 C/I']
 
         return_bl = row['Bl Hrs']
         redep_bl = nxt['Bl Hrs']
@@ -127,8 +139,14 @@ def normalize_ramp_returns(df):
         merged['Bl Hrs'] = datetime.time(th % 24, tm, 0)
         merged['_ramp_merged'] = True
 
+        # 야간 산정용: 병합 전 구간별 (Date/ATD/C-I/C-O) 보관
+        prev_segs = nxt['_night_segs'] if isinstance(nxt.get('_night_segs'), list) else [_mk_seg(nxt)]
+        merged['_night_segs'] = [_mk_seg(row)] + prev_segs
+
         replace_rows[j] = merged
-        merge_log.append((date_label, flight, origin, f"램프리턴(회항 Bl {bl_h:.2f}h) 자동 병합 — 연장시간은 인/아웃바운드 블락타임 합산({total_h:.2f}h) 기준"))
+        merge_log.append((date_label, flight, origin,
+            f"램프리턴(회항 Bl {bl_h:.2f}h) 자동 병합 — 연장은 블락타임 합산({total_h:.2f}h), "
+            f"야간은 회항편·재출발편 각각의 C/I~C/O 합산(지상 대기 제외)"))
 
     out_rows = []
     for idx, r in d.iterrows():
@@ -149,25 +167,8 @@ def normalize_ramp_returns(df):
 # 국내 재배치(리포지션) 자동 병합 — 예: SFO→GMP(커퓨) → GMP→ICN
 # ═══════════════════════════════════════════
 def normalize_domestic_reposition(df):
-    """
-    같은 편명·같은 운항 크루가 국내공항(GMP/ICN)을 경유해 이어서 운항하는
-    '리포지션 구간'을 하나의 비행으로 병합한다.
-
-    대표 케이스: 인천 커퓨로 SFO→GMP 착륙 후, GMP→ICN 재배치.
-    이때 두 구간은 원래 한 duty이므로 블락타임을 합산해 연장시간을 산정해야 하며,
-    월 귀속은 마지막 도착 구간(예: GMP→ICN, 익월 1일)을 기준으로 잡아야 한다.
-
-    처리 규칙:
-      1) 앞 구간의 도착지(To)가 국내공항(GMP/ICN)이고,
-      2) 같은 편명·같은 운항 크루 조합에서 그 국내공항을 출발지로 하는
-         뒤 구간이 REPOSITION_GAP_WINDOW_H 시간 이내에 존재하며,
-      3) 앞·뒤 구간이 서로 다른 실제 이동(단순 회항이 아닌 리포지션)일 때
-      → 두 행을 하나로 병합. ATD/STD·From은 앞 구간(최초 출발) 값,
-        ATA·운항 C/O·To·Date는 뒤 구간(최종 도착) 값을 사용,
-        Bl Hrs는 두 구간 합산값. (연장시간은 이 합산 Bl Hrs 기준으로 산정)
-    """
     d = df.copy().reset_index(drop=True)
-    date_dt = pd.to_datetime(d['Date'])
+    date_dt = _parse_flt_dates(d['Date'])
 
     def to_dt(i, t):
         if pd.isna(t):
@@ -203,7 +204,6 @@ def normalize_domestic_reposition(df):
             continue
         to_v = str(row['To']).strip().upper()
         from_v = str(row['From']).strip().upper()
-        # 앞 구간의 도착지가 국내이면서, 출발지는 국내가 아닌(=실제 장거리/국제선 도착) 리포지션 대상
         if not is_domestic(to_v) or is_domestic(from_v):
             continue
         if row['_ata_dt'] is None:
@@ -228,8 +228,8 @@ def normalize_domestic_reposition(df):
             continue
 
         drop_idx.add(i); drop_idx.add(j)
-        merged = nxt.copy()          # 최종 도착 구간 기준(Date/ATA/To/운항 C/O)
-        merged['From'] = row['From']  # 최초 출발지
+        merged = nxt.copy()
+        merged['From'] = row['From']
         merged['ATD']  = row['ATD']
         if pd.notna(row['STD']):
             merged['STD'] = row['STD']
@@ -243,7 +243,7 @@ def normalize_domestic_reposition(df):
         th = int(tot); tm = round((tot - th) * 60)
         if tm == 60: th += 1; tm = 0
         merged['Bl Hrs'] = datetime.time(th % 24, tm, 0)
-        merged['_ramp_merged'] = True  # 연장 산정 시 합산 Bl 기준 사용하도록 표시
+        merged['_ramp_merged'] = True
 
         replace_rows[j] = merged
         date_label = pd.to_datetime(nxt['Date']).strftime("%m/%d") if not pd.isna(nxt['Date']) else "?"
@@ -329,10 +329,6 @@ def parse_dhc_file(uploaded):
 # 파일: OBCA.xlsx 전용 파싱 (OBCA/OBFO Block Hours 합산)
 # ═══════════════════════════════════════════
 def parse_obca_file(uploaded):
-    """
-    OBCA.xlsx 전용 리포트 파싱. Position이 OBFO 또는 OBCA인 행의 Block Hours(timedelta)를
-    승무원별로 합산하여 반환.
-    """
     df = read_excel_safe(uploaded)
     data = df.iloc[6:].copy()
     data.columns = ["Crew Code","AC Type","Position","Block Hours","Cruise Time","Sectors","Valid From","Valid To"]
@@ -382,7 +378,6 @@ def classify_route(from_val, to_val):
     return None
 
 def build_flight_set_map(uploaded):
-    """Roster 전체를 훑어서 '편명 → Set구분(1set/2set/3P)' 매핑 생성 (국내 재배치 fallback용)."""
     raw, name_indices = _get_crew_sections(uploaded)
     votes = {}
     for idx_i, name_idx in enumerate(name_indices[:-1]):
@@ -443,12 +438,6 @@ def _get_crew_sections(uploaded):
     return raw, name_indices
 
 def _parse_crew_data(raw, name_idx, next_idx):
-    """
-    승무원 한 명의 스케줄 블록을 DataFrame으로 파싱.
-    - 15컬럼: working position(Pos) 포함
-    - 14컬럼: working position 컬럼 없음 → Pos 빈값
-    ※ 헤더 행을 직접 읽어 컬럼명을 매핑하므로, working position이 있으면 자동 인식된다.
-    """
     seg = raw.iloc[name_idx:next_idx]
     hdr_rows = seg[seg.iloc[:, 0] == "Date"].index
     if len(hdr_rows) == 0:
@@ -458,7 +447,6 @@ def _parse_crew_data(raw, name_idx, next_idx):
     data = raw.iloc[hdr_idx+1:next_idx].copy()
     ncols = len(data.columns)
 
-    # 헤더에서 working position 컬럼 위치 탐지 (있을 때만)
     pos_col_idx = None
     for ci, hv in enumerate(header_vals):
         h = hv.lower().replace(" ", "")
@@ -472,7 +460,6 @@ def _parse_crew_data(raw, name_idx, next_idx):
     else:
         data.columns = ["Date","Pairing","DC","CI_L","CO_L","Activity",
                         "From","Start_L","To","Finish_L","AC_Hotel","BH","FDP","Blhr"] + list(data.columns[14:])
-        # working position 컬럼이 별도로 있으면 그 값을 Pos로, 없으면 빈값
         if pos_col_idx is not None and pos_col_idx < len(raw.columns):
             data["Pos"] = raw.iloc[hdr_idx+1:next_idx, pos_col_idx].values
         else:
@@ -522,6 +509,15 @@ def _parse_crew_data(raw, name_idx, next_idx):
 
 # ── 교관수당 전용 파싱 ─────────────────────────────
 def parse_roster_file(uploaded, target_month=None, target_year=None, flight_set_map=None):
+    """
+    교관 비행 판정(페어링 단위):
+      한 페어링(group) 안의 실제 비행(YP) 행 중 하나라도 교관 DC(LIP·LCP·DLCP·I·I*)이면
+      그 페어링의 모든 YP 비행을 교관 비행으로 본다. (왕복 다른 쪽 DC가 R*·공란이어도 포함)
+
+    ※ 이전 버전은 '교관 DC 편명 ±1' 로 왕복편을 찾아서, F101D 처럼 101(ICN-LAX)/104(LAX-ICN)
+      편명이 ±1 이 아닌 페어링은 한쪽 구간이 누락됐다(8월 박형근 08/08 YP101 11:55 누락 원인).
+    ※ 비행 행에 교관 DC 가 없는 페어링(R* 단독, LIP 가 REST/OFF 행에만 있는 경우)은 기존과 같이 제외.
+    """
     raw, name_indices = _get_crew_sections(uploaded)
     detail_rows = []
     flight_set_map = flight_set_map or {}
@@ -536,27 +532,18 @@ def parse_roster_file(uploaded, target_month=None, target_year=None, flight_set_
 
         for gid, grp in data.groupby("group_id"):
             if grp["Pairing_ff"].isna().all(): continue
-            if not grp["DC"].isin(INSTR_DC).any(): continue
 
             all_flights = grp[grp["Activity"].apply(is_actual_flight)].copy()
+            if all_flights.empty: continue
             all_flights["Blhr_h"] = all_flights["Blhr"].apply(parse_hhmm)
             all_flights = all_flights[all_flights["Blhr_h"] > 0]
 
-            instr_nums = set()
-            for _, fr in all_flights[all_flights["DC"].isin(INSTR_DC)].iterrows():
-                m = re.search(r'\d+', str(fr["Activity"]))
-                if not m: continue
-                num = int(m.group())
-                instr_nums.add(num)
-                instr_nums.add(num + 1 if num % 2 == 1 else num - 1)
+            # 실제 비행 행에 교관 DC 가 하나도 없으면 교관 페어링 아님
+            dc_norm = all_flights["DC"].astype(str).str.strip()
+            if not dc_norm.isin(INSTR_DC).any():
+                continue
 
-            def in_pair(activity):
-                m = re.search(r'\d+', str(activity))
-                return int(m.group()) in instr_nums if m else False
-
-            flights = all_flights[all_flights["Activity"].apply(in_pair)]
-
-            for _, row in flights.iterrows():
+            for _, row in all_flights.iterrows():      # 페어링 내 전체 YP 비행
                 from_val = str(row["From"]).strip() if not pd.isna(row["From"]) else ""
                 to_val   = str(row["To"]).strip()   if not pd.isna(row["To"])   else ""
                 set_type = classify_route(from_val, to_val)
@@ -593,14 +580,6 @@ def parse_roster_file(uploaded, target_month=None, target_year=None, flight_set_
 
 # ── 전체 승무원 Roster 파싱 — DH/OBCA/OBFO 감지 + OBCA/OBFO Blhr 합산 ───────
 def parse_allcrew_roster(uploaded):
-    """
-    전체 승무원 Roster에서:
-    - DH 탑승자 → (date_str[UPPER], flight_no) 기준 연장/야간 제외 목록
-    - OBCA/OBFO 탑승자(working position 있을 때) → 동일 제외 목록 + 승무원별 Blhr 합산
-    반환: dh_ob_exclude dict, ob_sum DataFrame
-    ※ working position 컬럼이 없는 파일(14컬럼)이면 OBCA/OBFO는 로스터에서 감지되지 않으며,
-      이 경우 OBCA/OBFO 처리는 별도 OBCA.xlsx 파일에만 의존한다.
-    """
     raw, name_indices = _get_crew_sections(uploaded)
     dh_ob_exclude = {}
     ob_hours      = {}
@@ -624,7 +603,6 @@ def parse_allcrew_roster(uploaded):
 
             flights = grp[grp["Activity"].apply(is_actual_flight)]
             for _, frow in flights.iterrows():
-                # DH/OB 여부는 해당 flight 행 단위로 판단 (그룹 전체가 아니라 그 편 자체가 DH인지)
                 row_dc  = str(frow["DC"]).strip().upper()
                 row_pos = str(frow["Pos"]).strip().upper()
                 row_is_dh = (row_dc == "DH")
@@ -707,8 +685,27 @@ def adjust_ci_co_dates(atd_utc, ci_utc, co_utc):
         co_utc += timedelta(days=1)
     return ci_utc, co_utc
 
+def _date_str_of(raw_date):
+    if isinstance(raw_date, (datetime.datetime, pd.Timestamp)):
+        return raw_date.strftime("%d%b%y").upper()
+    return str(raw_date).strip().upper()
+
+def segment_ci_co_kst(date_raw, atd_t, ci_t, co_t):
+    """한 구간(행)의 ATD 기준으로 C/I·C/O 날짜를 보정해 KST datetime 으로 반환."""
+    ds = _date_str_of(date_raw)
+    atd_utc = combine_dt(ds, atd_t)
+    if not atd_utc:
+        return None, None
+    ci_utc = combine_dt(ds, ci_t)
+    co_utc = combine_dt(ds, co_t)
+    ci_utc, co_utc = adjust_ci_co_dates(atd_utc, ci_utc, co_utc)
+    ci_kst = (ci_utc + KST_OFFSET) if ci_utc else None
+    co_kst = (co_utc + KST_OFFSET) if co_utc else None
+    if co_kst and ci_kst and co_kst < ci_kst:
+        co_kst += timedelta(days=1)
+    return ci_kst, co_kst
+
 def route_type_of(origin, dest):
-    """From/To 조합으로 노선 구분(1set/2set/3P) 판정 (국내공항은 건너뜀)."""
     for v in (origin, dest):
         v = str(v).strip().upper()
         if v in DOMESTIC_REPOSITION: continue
@@ -718,11 +715,6 @@ def route_type_of(origin, dest):
     return None
 
 def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None):
-    """
-    해당 월의 801/802편 중 실제 운항 크루(DH 제외) 3명 이상인 편을 후보로 반환.
-    반환: [(mmdd, flight, [크루...]), ...]  (ATD KST 날짜 기준)
-    UI에서 이 후보를 보여주고 사용자가 3P 대상만 선택하도록 한다.
-    """
     out = []
     seen = set()
     for _, row in df.iterrows():
@@ -731,11 +723,7 @@ def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None)
         flight = normalize_flight(row["Flight"])
         if flight not in ("0801", "0802"):
             continue
-        raw_date = row["Date"]
-        if isinstance(raw_date, (datetime.datetime, pd.Timestamp)):
-            date_str = raw_date.strftime("%d%b%y").upper()
-        else:
-            date_str = str(raw_date).strip().upper()
+        date_str = _date_str_of(row["Date"])
         atd = combine_dt(date_str, row["ATD"])
         if not atd:
             continue
@@ -759,8 +747,6 @@ def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None)
 
 
 def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=None):
-    # p3_801_dates: 801/802편을 3P로 처리할 '출발 KST 날짜' 문자열 집합 (예: {"07/03","07/26","07/29"}).
-    #   151/152편은 상시 자동 3P, 801/802편은 이 목록에 지정된 날짜에만 3P로 계산.
     p3_801_dates = set(p3_801_dates or [])
     sum_rows, det_rows = [], []
     grouped = {}
@@ -769,11 +755,7 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
         crew_str = row["운항 Crew"]
         if pd.isna(crew_str): continue
 
-        raw_date = row["Date"]
-        if isinstance(raw_date, (datetime.datetime, pd.Timestamp)):
-            date_str = raw_date.strftime("%d%b%y").upper()
-        else:
-            date_str = str(raw_date).strip().upper()   # ← DH 키(로스터)와 대소문자 일치
+        date_str = _date_str_of(row["Date"])
 
         flight = normalize_flight(row["Flight"])
         if not flight:
@@ -803,13 +785,31 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
             continue
 
         bl    = blhrs_decimal(row["Bl Hrs"])
-        night = calc_night(ci_kst, co_kst) if night_in_month else 0.0
+
+        # ── 야간 산정 ──
+        # 램프리턴 병합행(_night_segs 보유)은 병합 전 구간별 C/I~C/O 로 각각 계산해 합산.
+        # (회항 착륙 후 재출발까지의 지상 대기시간은 야간에 포함하지 않음)
+        segs = row.get('_night_segs', None) if hasattr(row, 'get') else None
+        if isinstance(segs, list) and segs:
+            night = 0.0
+            seg_cis, seg_cos = [], []
+            for sg in segs:
+                s_ci, s_co = segment_ci_co_kst(sg["date"], sg["atd"], sg["ci"], sg["co"])
+                if s_ci and s_co:
+                    night += calc_night(s_ci, s_co)
+                    seg_cis.append(s_ci); seg_cos.append(s_co)
+            if seg_cis: ci_kst = min(seg_cis)
+            if seg_cos: co_kst = max(seg_cos)
+            if not night_in_month:
+                night = 0.0
+        else:
+            night = calc_night(ci_kst, co_kst) if night_in_month else 0.0
+
         from_v = str(row['From']).strip().upper() if not pd.isna(row['From']) else ""
         to_v   = str(row['To']).strip().upper()   if not pd.isna(row['To'])   else ""
         route = f"{row['From']}→{row['To']}"
         is_ramp_merged = bool(row.get('_ramp_merged', False)) if hasattr(row, 'get') else False
 
-        # 운항 크루 수(3P 판정용): OAL 아닌 실제 편에서 크루명 개수
         crew_names_row = [n for n in str(crew_str).split() if n and n != 'nan']
         rtype = route_type_of(from_v, to_v)
 
@@ -857,11 +857,7 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
             g["is_ramp_merged"] = True
         g["night"] += night
 
-    # ── 3P 판정 ────────────────────────────────────────────────────
-    # 151·152편(HNL): 3인 운항 시 상시 자동 3P.
-    # 801·802편(HKG): 자동 구별이 불가능하므로(3인 편성이 상시 발생) 사용자가
-    #                 지정한 날짜(p3_801_dates)에 한해서만 3P로 계산.
-    # 3P시간 = 해당 편 Bl Hrs.
+    # ── 3P 판정 ──
     P3_AUTO_FLIGHTS = {"0151", "0152"}
     P3_DESIG_FLIGHTS = {"0801", "0802"}
     for g in grouped.values():
@@ -879,7 +875,7 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
             is_3p = True
         g["p3_bl"] = g["bl_total"] if is_3p else 0.0
 
-    # ── 연장시간 기본값 산정 ──────────────────────────────────────────
+    # ── 연장시간 기본값 산정 ──
     for g in grouped.values():
         if g["is_ramp_merged"]:
             g["ot"] = max(0.0, g["bl_total"] - 8) if g["atd_in_month"] else 0.0
@@ -999,7 +995,7 @@ def build_excel(flt_sum, flt_det, calc_df, instr_det, target_year, target_month)
 
     ws1=wb.active; ws1.title="수당 요약"
     title_row(ws1, f"{label} 운항 수당 정산표 — 요약", 5,
-              "※ 야간: 22:00~06:00(KST) C/I기준 귀속 | 연장: 일 8시간 초과(ATD기준) | 3P: 1set 노선 3인 운항 또는 HNL | OAL·DH·OBCA/OBFO 제외")
+              "※ 야간: 22:00~06:00(KST) C/I기준 귀속(램프리턴은 구간별 합산) | 연장: 일 8시간 초과(ATD기준) | 3P: 151/152 자동, 801/802 지정일 | OAL·DH·OBCA/OBFO 제외")
     style_hdr(ws1, 3, ["No","이름","야간 시간","연장 시간","3P 시간"])
     for i,row in flt_sum.iterrows():
         r=i+4
@@ -1077,7 +1073,7 @@ def build_excel(flt_sum, flt_det, calc_df, instr_det, target_year, target_month)
     ws5=wb.create_sheet("교관수당 요약")
     hdrs5=["No","이름","1set 합계","2set 합계","3P 합계","교관시간 총계"]
     title_row(ws5,f"{label} 교관 비행 수당 요약",len(hdrs5),
-              "※ 1set=BH전체(DAD·BKK·HKG·NRT) | 2set=BH×1/2(DAC·LAX·EWR·SFO·IAD) | 3P=BH×1/3(HNL)")
+              "※ 1set=BH전체(DAD·BKK·HKG·NRT) | 2set=BH×1/2(DAC·LAX·EWR·SFO·IAD) | 3P=BH×1/3(HNL) | 교관 DC 페어링 내 전체 비행 포함")
     style_hdr(ws5,3,hdrs5)
     if not instr_det.empty:
         instr_sum=(instr_det.groupby("이름").agg(
@@ -1176,9 +1172,7 @@ if all_uploaded:
         missing = required - set(flt_df.columns)
         if missing: st.error(f"FltReport 필수 열 없음: {missing}"); st.stop()
 
-        # ── 램프리턴/불이착 자동 보정 ──
         flt_df, ramp_log = normalize_ramp_returns(flt_df)
-        # ── 국내 재배치(GMP 등) 자동 병합 ──
         flt_df, repo_log = normalize_domestic_reposition(flt_df)
 
         if ramp_log:
@@ -1213,12 +1207,10 @@ if all_uploaded:
         selected_str = st.selectbox("📅 정산할 월 선택", [str(p) for p in available])
         sel = pd.Period(selected_str, freq="M"); target_year, target_month = sel.year, sel.month
 
-        # ── 801/802편 3P 지정 (151/152는 자동, 801/802는 아래에서 선택한 날짜만 3P) ──
         cand_801 = list_801_3crew_candidates(flt_df, target_month, target_year, dh_ob_exclude)
         p3_801_dates = set()
         st.markdown("**🛫 801/802편 3P 지정** — 아래는 해당 월 801/802편 중 3인 편성 편입니다. 실제 3P(3인 운항 수당) 대상 날짜만 체크하세요. (151/152편은 자동 3P 처리)")
         if cand_801:
-            # 날짜별로 묶어서 표시 (801/802 왕복이 같은 날짜면 한 줄)
             by_date = {}
             for mmdd, flight, real in cand_801:
                 by_date.setdefault(mmdd, []).append((flight, real))
@@ -1241,9 +1233,9 @@ if all_uploaded:
             st.markdown("""
 | 항목 | 기준 |
 |------|------|
-| **램프리턴/회항 보정** | From==To(같은 편명 회항) 자동 감지 → 재출발편과 병합, 연장은 블락 합산 기준 |
+| **램프리턴/회항 보정** | From==To(같은 편명 회항) 자동 감지 → 재출발편과 병합. 연장은 블락 합산, **야간은 회항편·재출발편 각각의 C/I~C/O 로 계산해 합산(지상 대기 제외)**, C/I 는 최초 회항편 기준 |
 | **국내 재배치 병합** | SFO→GMP(커퓨)→GMP→ICN처럼 같은 편명·크루가 국내공항 경유 시 병합 → 연장 블락 합산, 월 귀속은 최종 도착 기준 |
-| **야간** | 운항 C/I~C/O(KST) 중 22:00~06:00 겹치는 시간 / C/I KST 기준 월 귀속 |
+| **야간** | 운항 C/I~C/O(KST) 중 22:00~06:00 겹치는 시간 / C/I KST 기준 월 귀속 / 1건 최대 8시간 |
 | **연장** | ATD~ATA(KST) 8시간 초과분 / ATD KST 기준 월 귀속 / 같은 편명 분할행은 구간 시간 합산 |
 | **3P** | 151·152편(HNL): 3인 운항 시 자동 3P / 801·802편(HKG): 위에서 지정한 날짜만 3P / 3P시간 = 해당 편 Bl Hrs |
 | **OAL** | 편명에 OAL 포함된 행 제외 |
@@ -1252,7 +1244,7 @@ if all_uploaded:
 | **총비행시간** | Block + DHC×50% - OBCA/OBFO |
 | **DAYOFF 미달** | 월 DAYOFF 8회 미만 |
 | **교관수당 1set/2set/3P** | BH×1 / BH×1/2 / BH×1/3 |
-| **교관 DC** | LIP·LCP·DLCP·I·I* |
+| **교관 비행 판정** | 페어링 내 비행 행에 교관 DC(LIP·LCP·DLCP·I·I*)가 하나라도 있으면 **그 페어링의 모든 YP 비행** 포함 (101/104 처럼 편명이 ±1 이 아닌 왕복도 포함) |
             """)
 
         if dh_ob_exclude:
