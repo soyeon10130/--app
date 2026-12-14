@@ -582,6 +582,7 @@ def parse_roster_file(uploaded, target_month=None, target_year=None, flight_set_
 def parse_allcrew_roster(uploaded):
     raw, name_indices = _get_crew_sections(uploaded)
     dh_ob_exclude = {}
+    dhc_exclude   = {}
     ob_hours      = {}
 
     for idx_i, name_idx in enumerate(name_indices[:-1]):
@@ -596,9 +597,10 @@ def parse_allcrew_roster(uploaded):
             dc_vals  = grp["DC"].astype(str).str.strip().str.upper()
             pos_vals = grp["Pos"].astype(str).str.strip().str.upper()
             is_dh = dc_vals.eq("DH").any()
+            is_dhc = dc_vals.eq("DHC").any()
             is_ob = pos_vals.isin(["OBFO","OBCA"]).any()
 
-            if not (is_dh or is_ob):
+            if not (is_dh or is_dhc or is_ob):
                 continue
 
             flights = grp[grp["Activity"].apply(is_actual_flight)]
@@ -606,17 +608,22 @@ def parse_allcrew_roster(uploaded):
                 row_dc  = str(frow["DC"]).strip().upper()
                 row_pos = str(frow["Pos"]).strip().upper()
                 row_is_dh = (row_dc == "DH")
+                row_is_dhc = (row_dc == "DHC")
                 row_is_ob = (row_pos in ("OBFO","OBCA"))
-                if not (row_is_dh or row_is_ob):
+                if not (row_is_dh or row_is_dhc or row_is_ob):
                     continue
 
-                date_str = str(frow["Date_ff"]).strip().upper()
+                # Roster 날짜가 Excel datetime으로 읽히는 경우에도 FltReport 키와 같은 형식으로 맞춘다.
+                date_str = _date_str_of(frow["Date_ff"])
                 activity = str(frow["Activity"]).strip()
                 m = re.search(r'\d+', activity)
                 if not m: continue
                 flight_no = str(int(m.group())).lstrip("0") or "0"
                 key = (date_str, flight_no)
-                dh_ob_exclude.setdefault(key, set()).add(crew_name)
+                if row_is_dhc:
+                    dhc_exclude.setdefault(key, set()).add(crew_name)
+                if row_is_dh or row_is_ob:
+                    dh_ob_exclude.setdefault(key, set()).add(crew_name)
 
                 if row_is_ob:
                     blhr_h = parse_hhmm(frow["Blhr"])
@@ -627,7 +634,7 @@ def parse_allcrew_roster(uploaded):
         for name, hrs in ob_hours.items()
     ]) if ob_hours else pd.DataFrame(columns=["Crew Code","OBCA_OBFO"])
 
-    return dh_ob_exclude, ob_sum
+    return dh_ob_exclude, dhc_exclude, ob_sum
 
 # ═══════════════════════════════════════════
 # FltReport 수당 계산
@@ -714,7 +721,7 @@ def route_type_of(origin, dest):
         if v in SET3P_DEST: return "3P"
     return None
 
-def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None):
+def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None, dhc_exclude=None):
     out = []
     seen = set()
     for _, row in df.iterrows():
@@ -733,7 +740,8 @@ def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None)
         crew = [c for c in str(row["운항 Crew"]).split() if c and c != "nan"]
         dh_key = (date_str, flight.lstrip("0") or "0")
         excluded = (dh_ob_exclude or {}).get(dh_key, set())
-        real = [c for c in crew if c not in excluded]
+        dhc_names = (dhc_exclude or {}).get(dh_key, set())
+        real = [c for c in crew if c not in excluded and c not in dhc_names]
         if len(real) < 3:
             continue
         mmdd = atd_kst.strftime("%m/%d")
@@ -746,7 +754,7 @@ def list_801_3crew_candidates(df, target_month, target_year, dh_ob_exclude=None)
     return out
 
 
-def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=None):
+def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=None, dhc_exclude=None):
     p3_801_dates = set(p3_801_dates or [])
     sum_rows, det_rows = [], []
     grouped = {}
@@ -865,7 +873,8 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
             continue
         dh_key = (g["date_str"], g["flight"].lstrip("0") or "0")
         excluded = (dh_ob_exclude or {}).get(dh_key, set())
-        real_crew = [n for n in g["crew_names"] if n not in excluded]
+        dhc_names = (dhc_exclude or {}).get(dh_key, set())
+        real_crew = [n for n in g["crew_names"] if n not in excluded and n not in dhc_names]
         n_real = len(real_crew)
         atd_mmdd = g["atd_kst"].strftime("%m/%d")
         is_3p = False
@@ -929,13 +938,17 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
         route    = " + ".join(g["routes"])
         dh_key   = (date_str, flight.lstrip("0") or "0")
         excluded = (dh_ob_exclude or {}).get(dh_key, set())
+        dhc_names = (dhc_exclude or {}).get(dh_key, set())
 
         for name in g["crew_str"].split():
             name = name.strip()
             if not name: continue
             if name in excluded: continue
 
-            sum_rows.append({"이름": name, "night": night, "ot": ot, "p3": p3})
+            # DHC 승무원은 해당 편의 연장·3P 대상에서 제외하되, 야간은 기존 기준대로 둔다.
+            crew_ot = 0.0 if name in dhc_names else ot
+            crew_p3 = 0.0 if name in dhc_names else p3
+            sum_rows.append({"이름": name, "night": night, "ot": crew_ot, "p3": crew_p3})
             det_rows.append({
                 "이름":     name,
                 "날짜":     g["atd_kst"].strftime("%m/%d"),
@@ -946,8 +959,8 @@ def process_flt(df, target_month, target_year, dh_ob_exclude=None, p3_801_dates=
                 "CI(KST)":  fmt_time(g["ci_kst"]),
                 "CO(KST)":  fmt_time(g["co_kst"]),
                 "야간(h)":  night,
-                "연장(h)":  ot,
-                "3P(h)":    p3,
+                "연장(h)":  crew_ot,
+                "3P(h)":    crew_p3,
             })
 
     if not sum_rows: return pd.DataFrame(), pd.DataFrame()
@@ -1190,7 +1203,7 @@ if all_uploaded:
 
         base_df = parse_dhc_file(dhc_file)
 
-        dh_ob_exclude, ob_sum_roster = parse_allcrew_roster(allcrew_file)
+        dh_ob_exclude, dhc_exclude, ob_sum_roster = parse_allcrew_roster(allcrew_file)
         ob_sum_file = parse_obca_file(ob_file)
         ob_sum = merge_ob_sums(ob_sum_roster, ob_sum_file)
         calc_df = calc_summary(base_df, ob_sum)
@@ -1201,13 +1214,15 @@ if all_uploaded:
         n_instr    = instr_det_all["이름"].nunique() if not instr_det_all.empty else 0
         n_dh_pairs = len(dh_ob_exclude)
         dh_names   = set(n for names in dh_ob_exclude.values() for n in names)
+        dhc_names  = set(n for names in dhc_exclude.values() for n in names)
+        n_dhc_pairs = len(dhc_exclude)
         n_ob       = len(ob_sum)
-        st.success(f"✅ 5개 파일 로드 완료 — FltReport {len(flt_df):,}행 · 승무원 {len(base_df)}명 · 교관 {n_instr}명 · DH 제외 {len(dh_names)}명({n_dh_pairs}건) · OBCA/OBFO 차감 {n_ob}명")
+        st.success(f"✅ 5개 파일 로드 완료 — FltReport {len(flt_df):,}행 · 승무원 {len(base_df)}명 · 교관 {n_instr}명 · DH 제외 {len(dh_names)}명({n_dh_pairs}건) · DHC 연장/3P 제외 {len(dhc_names)}명({n_dhc_pairs}건) · OBCA/OBFO 차감 {n_ob}명")
 
         selected_str = st.selectbox("📅 정산할 월 선택", [str(p) for p in available])
         sel = pd.Period(selected_str, freq="M"); target_year, target_month = sel.year, sel.month
 
-        cand_801 = list_801_3crew_candidates(flt_df, target_month, target_year, dh_ob_exclude)
+        cand_801 = list_801_3crew_candidates(flt_df, target_month, target_year, dh_ob_exclude, dhc_exclude)
         p3_801_dates = set()
         st.markdown("**🛫 801/802편 3P 지정** — 아래는 해당 월 801/802편 중 3인 편성 편입니다. 실제 3P(3인 운항 수당) 대상 날짜만 체크하세요. (151/152편은 자동 3P 처리)")
         if cand_801:
@@ -1240,6 +1255,7 @@ if all_uploaded:
 | **3P** | 151·152편(HNL): 3인 운항 시 자동 3P / 801·802편(HKG): 위에서 지정한 날짜만 3P / 3P시간 = 해당 편 Bl Hrs |
 | **OAL** | 편명에 OAL 포함된 행 제외 |
 | **DH 제외** | 전체 Roster DC='DH' 자동 감지 → 연장·야간·3P 제외 (날짜 대소문자 일치) |
+| **DHC 제외** | 전체 Roster DC='DHC' 자동 감지 → 해당 편 개인별 연장·3P 제외 (야간은 기존 기준 유지) |
 | **OBCA/OBFO 제외/차감** | 전체 Roster working position(있을 때) + 별도 OBCA.xlsx 합산 → 총비행시간 차감 |
 | **총비행시간** | Block + DHC×50% - OBCA/OBFO |
 | **DAYOFF 미달** | 월 DAYOFF 8회 미만 |
@@ -1251,10 +1267,14 @@ if all_uploaded:
             with st.expander(f"✈️ DH/OBCA/OBFO 자동 감지 현황 ({len(dh_ob_exclude)}건)"):
                 for (date_str, flt_no), names in sorted(dh_ob_exclude.items()):
                     st.write(f"**{date_str} 편명 {flt_no}**: {', '.join(sorted(names))}")
+        if dhc_exclude:
+            with st.expander(f"🪑 DHC 해당 편 수당 제외 현황 ({len(dhc_exclude)}건)"):
+                for (date_str, flt_no), names in sorted(dhc_exclude.items()):
+                    st.write(f"**{date_str} 편명 {flt_no}**: {', '.join(sorted(names))} — 연장·3P 제외")
 
         if st.button("🚀 정산 실행", type="primary", use_container_width=True):
             with st.spinner("계산 중..."):
-                flt_sum, flt_det = process_flt(flt_df, target_month, target_year, dh_ob_exclude, p3_801_dates)
+                flt_sum, flt_det = process_flt(flt_df, target_month, target_year, dh_ob_exclude, p3_801_dates, dhc_exclude)
                 instr_det = parse_roster_file(rost_file, target_month, target_year, flight_set_map=flight_set_map)
 
             if flt_sum.empty:
